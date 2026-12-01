@@ -1,7 +1,7 @@
 """kvcache data-path micro-bench (no sglang).
 
-Drives autumn.BatchClient over a contiguous pinned-style host pool (numpy),
-exactly the kvcache v1 hot path (per-page put_from / get_into into pinned
+Drives autumn.EventBatchClient over a contiguous pinned-style host pool (numpy),
+exactly the kvcache v1 hot path (per-page batched set / get into pinned
 pages), and reports write/read throughput.
 
 "ucx ⟹ zerocopy": there is no longer a `bulk` flag. The zero-copy data
@@ -28,7 +28,6 @@ ENDPOINT = os.environ.get("AUTUMN_KVCACHE_ENDPOINT", "127.0.0.1:9001")
 TRANSPORT = os.environ.get("AUTUMN_TRANSPORT", "ucx")
 N_PAGES = int(os.environ.get("AUTUMN_BENCH_PAGES", "512"))
 PAGE = int(os.environ.get("AUTUMN_BENCH_PAGE_KB", "256")) * 1024
-CAP = int(os.environ.get("AUTUMN_BENCH_CAP", "8"))
 ROUNDS = int(os.environ.get("AUTUMN_BENCH_ROUNDS", "5"))
 # Every client must bind a key scope. The bench writes into its OWN `bench/`
 # namespace so it never touches fs/kvc/mem.
@@ -37,7 +36,7 @@ NAMESPACE = os.environ.get("AUTUMN_BENCH_NAMESPACE", "bench")
 
 def run():
     # bulk is auto-derived from the transport (set below). bc.bulk() reports it.
-    bc = autumn.BatchClient(ENDPOINT, per_worker_cap=CAP, scope=NAMESPACE)
+    bc = autumn.EventBatchClient(ENDPOINT, scope=NAMESPACE)
     # One contiguous pool; per-page views (zero-copy numpy slices).
     pool = np.zeros(N_PAGES * PAGE, dtype=np.uint8)
     for i in range(N_PAGES):
@@ -48,12 +47,12 @@ def run():
 
     def time_put():
         t = time.perf_counter()
-        ok = bc.put_from(keys, views)
+        ok = bc.wait(bc.submit_batch_set(keys, views))
         return sum(ok), time.perf_counter() - t
 
     def time_get():
         t = time.perf_counter()
-        ok = bc.get_into(keys, views)
+        ok = bc.wait(bc.submit_batch_get(keys, views))
         return sum(ok), time.perf_counter() - t
 
     okw, _ = time_put()  # warm + first write
@@ -67,7 +66,7 @@ def run():
 def main():
     autumn.set_transport(TRANSPORT)
     print(f"endpoint={ENDPOINT} transport={TRANSPORT} pages={N_PAGES} page={PAGE//1024}KiB "
-          f"cap={CAP} rounds={ROUNDS}")
+          f"rounds={ROUNDS}")
     run()
     print("  (A/B: re-run with AUTUMN_TRANSPORT=tcp vs =ucx)")
 

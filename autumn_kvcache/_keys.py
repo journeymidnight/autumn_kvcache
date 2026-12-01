@@ -128,7 +128,7 @@ def full_key(model: str, content_hash: str, pool: str, tail: str = "") -> bytes:
     ``kvc`` binding scope: ``{h}/{model}/{pool}/{content_hash}{tail}``, ``h``
     the hash's first char.
 
-    The ``BatchClient`` is bound to ``scope="kvc"`` and PREPENDS ``kvc/``
+    The ``EventBatchClient`` is bound to ``scope="kvc"`` and PREPENDS ``kvc/``
     itself, so the builder emits only the relative part. ``model`` is the
     per-model instance scope (what ``build_model_scope`` returns).
     """

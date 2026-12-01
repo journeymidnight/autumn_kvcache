@@ -1,7 +1,7 @@
 # autumn-kvcache
 
 Daemon-less KV-cache **L3 storage backends** built on the autumn-rs partition
-layer. Two adapters, one data plane (`autumn.BatchClient` + the sync/async
+layer. Two adapters, one data plane (`autumn.EventBatchClient` + the sync/async
 `_bridge`):
 
 | Adapter | Engine | Contract | Module |
@@ -20,7 +20,7 @@ pin as `AUTUMN_IMAGE_PIN` for exactly this reason.
 The PyO3 extension (`import autumn`) is the `autumn-rs` distribution on PyPI:
 one manylinux abi3 wheel per architecture for every CPython >= 3.11. It must
 speak the cluster's wire version; each autumn-rs release note says which
-wheel it works with (0.1.2: the 0.1.2 wheel). The wheel speaks TCP, and UCX
+wheel it works with (0.4.0, the first with `EventBatchClient`: the 0.4.0 wheel). The wheel speaks TCP, and UCX
 through the host's library (>= 1.17, `libucp.so.0` on the loader path). For a
 cluster built from another commit, build the extension from that commit
 (below).
@@ -146,10 +146,10 @@ CUDA_VISIBLE_DEVICES=1 vllm serve /models/Qwen3-8B --served-model-name qwen3 \
 ```
 
 `kv_connector_extra_config` keys: `endpoint` (autumn manager `host:port`,
-required), `transport` (`tcp` default, or `ucx`), `max_inflight`, `ttl_secs`,
+required), `transport` (`tcp` default, or `ucx`), `ttl_secs`,
 `model_id` (optional explicit model identity — see below). The client reads
 with one Rust worker: ~5 GB/s per rank on TCP, ~42 GB/s on UCX (rendezvous
-into the page); `client_workers` is no longer read.
+into the page); `client_workers` and `max_inflight` are no longer read.
 
 ### What the external cache does (and does not) speed up
 

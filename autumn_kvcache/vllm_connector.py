@@ -2,7 +2,7 @@
 
 Native vLLM KV connector that offloads paged KV-cache blocks into the autumn
 partition layer, reusing the SAME data plane as the sglang backend
-(`autumn.BatchClient` + the sync/async `_bridge`). No daemon, no local DRAM
+(`autumn.EventBatchClient` + the sync/async `_bridge`). No daemon, no local DRAM
 cache — partition is the only persistence path.
 
 Plug in via:
@@ -262,7 +262,6 @@ class _AutumnKVStore:
         endpoint: str,
         model_scope: str,
         transport: str = "tcp",
-        max_inflight: Optional[int] = None,
         ttl_secs: int = 0,
         direct_read: bool = True,
         auth_principal: Optional[str] = None,
@@ -303,8 +302,6 @@ class _AutumnKVStore:
             except Exception as e:  # noqa: BLE001
                 log.warning("set_transport(%s) failed, falling back to tcp: %r", transport, e)
                 transport = "tcp"
-        default_cap = 16 if transport == "ucx" else 64
-        cap = int(max_inflight) if max_inflight else default_cap
         # Hot-path: GIL-releasing batched client (bulk on UCX for large pages).
         # direct_read (default ON) sends ≥64 KiB KV-page gets
         # STRAIGHT to an EN (bypassing the PS); <64 KiB pages stay on the proxy
@@ -317,9 +314,7 @@ class _AutumnKVStore:
             self._direct_read,
             "EN-direct" if self._direct_read else "PS-proxy",
         )
-        self._batch = autumn.BatchClient(
-            endpoint, per_worker_cap=max(1, cap), direct=self._direct_read, **self._auth
-        )
+        self._batch = autumn.EventBatchClient(endpoint, direct=self._direct_read, **self._auth)
         # Low-frequency existence probing on its own loop thread. The probe
         # client carries the same credential — authz gates reads on protected
         # prefixes too, and a credential-less probe would turn every
@@ -423,7 +418,8 @@ class _AutumnKVStore:
         keys, pieces, counts = self._pieces(content_hash, layer_names, views)
         try:
             ranks = [rank] * len(keys)
-            return self._per_layer(list(self._batch.put_from(keys, pieces, self._layer_ttl, region, ranks)), counts)
+            ok = self._batch.wait(self._batch.submit_batch_set(keys, pieces, self._layer_ttl, region, ranks))
+            return self._per_layer(ok, counts)
         except Exception as e:  # noqa: BLE001
             log.debug("save_layers put_from error (n=%d): %r", len(keys), e)
             return [False] * len(layer_names)
@@ -433,7 +429,7 @@ class _AutumnKVStore:
         over UCX, dests inside `region` receive with no copy (as `save_layers`)."""
         keys, pieces, counts = self._pieces(content_hash, layer_names, dests)
         try:
-            return self._per_layer(list(self._batch.get_into(keys, pieces, region)), counts)
+            return self._per_layer(self._batch.wait(self._batch.submit_batch_get(keys, pieces, region)), counts)
         except Exception as e:  # noqa: BLE001
             log.debug("load_layers get_into error (n=%d): %r", len(keys), e)
             return [False] * len(layer_names)
@@ -700,17 +696,18 @@ class AutumnKVConnector(KVConnectorBase_V1):  # type: ignore[misc]
                 "kv_connector_extra_config: auth_principal set without "
                 "auth_credential_file"
             )
-        if "client_workers" in extra:
-            log.warning(
-                "autumn-kvcache: kv_connector_extra_config client_workers=%r is no "
-                "longer used (BatchClient has one worker); remove it",
-                extra["client_workers"],
-            )
+        for gone in ("client_workers", "max_inflight"):
+            if gone in extra:
+                log.warning(
+                    "autumn-kvcache: kv_connector_extra_config %s=%r is no "
+                    "longer used (the client has one worker); remove it",
+                    gone,
+                    extra[gone],
+                )
         self._store = _AutumnKVStore(
             endpoint,
             self._model_scope,
             transport=transport,
-            max_inflight=extra.get("max_inflight"),
             ttl_secs=ttl_secs,
             direct_read=bool(direct_read),
             auth_principal=auth_principal,
@@ -744,7 +741,7 @@ class AutumnKVConnector(KVConnectorBase_V1):  # type: ignore[misc]
         # the prefill critical path: the store-dedup probe, the D2H copy into
         # the prefix's host buffer and, with the last tokens, the durable
         # put_from and the marker. One worker thread: put_from hands the whole
-        # batch to the BatchClient's worker.
+        # batch to the EventBatchClient's worker.
         self._pending_saves: dict = {}
         self._save_jobs: dict = {}  # req_id -> _SaveJob not yet given its last tokens
         self._save_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="autumn-kvc-save")
@@ -969,7 +966,7 @@ class AutumnKVConnector(KVConnectorBase_V1):  # type: ignore[misc]
                 self._load_failed_block_ids.update(rm.block_ids)
                 continue
             # Build one staging buffer per layer, then fetch ALL layers in ONE
-            # batched zero-copy get (`load_layers` → BatchClient.get_into, bulk on
+            # batched zero-copy get (`load_layers` → EventBatchClient, bulk on
             # UCX, fans across workers) — was 64 separate round trips per request.
             layer_names = list(self._kv_caches.keys())
             templates = []

@@ -13,7 +13,7 @@ authors = [{ name = "autumn-rs contributors" }]
 dependencies = [
   # The native client, `import autumn`. Pinned: it must be the release that
   # matches AUTUMN_REV (see README, "Which autumn-rs this tracks").
-  "autumn-rs==0.1.2",
+  "autumn-rs==0.4.0",
   "numpy",
 ]
 

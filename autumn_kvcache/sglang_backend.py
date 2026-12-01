@@ -401,24 +401,22 @@ class AutumnKVCacheStorage(HiCacheStorage):  # type: ignore[misc]
             except Exception as e:  # noqa: BLE001
                 log.warning("set_transport(%s) failed, falling back to tcp: %r", transport, e)
                 transport = "tcp"
-        # Hot path: the GIL-releasing Rust BatchClient. One PyO3 call extracts
-        # all dest pointers under the GIL, then py.allow_threads while its Rust
-        # worker receives the values straight into the pinned pages, which also
-        # frees the GIL during a batch so sglang's other threads run.
+        # Hot path: the Rust EventBatchClient. One PyO3 call extracts all dest
+        # pointers under the GIL and hands the batch to its worker, which
+        # receives the values straight into the pinned pages; `wait` blocks
+        # with the GIL released, so sglang's other threads run.
         #
         # One worker: on UCX the values come by rendezvous (one rank reads
         # 16 MiB pages from PS memory at ~42 GB/s); on TCP one worker reads
-        # ~5 GB/s, 2 GiB in ~0.4 s against ~1 s to recompute. The old
-        # `client_workers` knob is gone (more workers spent whole cores on TCP
-        # for latency only, each with its own routing and connections).
-        default_cap = 16 if transport == "ucx" else 64
-        self._max_inflight = int(extra_config.get("max_inflight", default_cap))
-        if "client_workers" in extra_config:
-            log.warning(
-                "autumn-kvcache: extra_config client_workers=%r is no longer used "
-                "(BatchClient has one worker); remove it",
-                extra_config["client_workers"],
-            )
+        # ~5 GB/s, 2 GiB in ~0.4 s against ~1 s to recompute.
+        for gone in ("client_workers", "max_inflight"):
+            if gone in extra_config:
+                log.warning(
+                    "autumn-kvcache: extra_config %s=%r is no longer used "
+                    "(the client has one worker); remove it",
+                    gone,
+                    extra_config[gone],
+                )
         # `ttl_secs` (default 0 = no expiry): relative TTL applied to every L3
         # page write. Content-addressed keys never invalidate, so a TTL is the
         # only reclamation knob. sglang manages its own existence (its hash
@@ -431,7 +429,7 @@ class AutumnKVCacheStorage(HiCacheStorage):  # type: ignore[misc]
             raise ValueError(f"ttl_secs must be non-negative, got {self._ttl_secs}")
         # "ucx ⟹ zerocopy": the zero-copy data path (MSG_PUT_BULK write +
         # MSG_GET_BULK read for large pages) is now the DEFAULT whenever the
-        # transport is UCX — no opt-in flag. BatchClient derives it from the
+        # transport is UCX — no opt-in flag. EventBatchClient derives it from the
         # process transport set by set_transport() above. On TCP the regular
         # path is used. (The old extra_config["bulk"] opt-in was removed; KV-cache
         # pages are large so reads cross the bulk size threshold and writes are
@@ -463,11 +461,8 @@ class AutumnKVCacheStorage(HiCacheStorage):  # type: ignore[misc]
             raise ValueError(
                 "extra_config: auth_principal set without auth_credential_file"
             )
-        self._batch = autumn.BatchClient(
-            endpoint, per_worker_cap=max(1, self._max_inflight), **auth
-        )
-        # Low-frequency v0 / clear paths (and batch_exists with a native module
-        # without BatchClient.exists) use a regular async Client on its own loop thread.
+        self._batch = autumn.EventBatchClient(endpoint, **auth)
+        # Low-frequency v0 / clear paths use a regular async Client on its own loop thread.
         self._loop0 = new_loop()
         self._client = run_on(self._loop0, lambda: autumn.Client.connect(endpoint, **auth))
         self._mem_pool_host = None
@@ -526,10 +521,7 @@ class AutumnKVCacheStorage(HiCacheStorage):  # type: ignore[misc]
     def _present(self, page_keys) -> List[bool]:
         """Per page: every value it is stored as exists."""
         flat = [k for ks in page_keys for k in ks]
-        # BatchClient.exists takes the GIL back once; batch_head (only for a
-        # native module without it) crosses threads several times.
-        exists = getattr(self._batch, "exists", None)
-        found = iter(exists(flat) if exists else run(lambda: self._client.batch_head(flat)))
+        found = iter(self._batch.wait(self._batch.submit_batch_exists(flat)))
         return [all([next(found) for _ in ks]) for ks in page_keys]
 
     def _put_pages(self, pool, base_keys, starts, first_page: int = 0) -> List[bool]:
@@ -564,7 +556,7 @@ class AutumnKVCacheStorage(HiCacheStorage):  # type: ignore[misc]
                     bufs += segs
                     owner += [i] * len(segs)
             region = self._scratch_region() if codec.kind == _PageCodec.COPY else codec.region
-            ok = list(self._batch.put_from(keys, bufs, self._ttl_secs, region, ranks))
+            ok = self._batch.wait(self._batch.submit_batch_set(keys, bufs, self._ttl_secs, region, ranks))
             for i in todo:
                 stored[i] = True
             for i, good in zip(owner, ok):
@@ -578,7 +570,7 @@ class AutumnKVCacheStorage(HiCacheStorage):  # type: ignore[misc]
         if codec.kind == _PageCodec.COPY:
             scratch = self._scratch(len(starts) * codec.nbytes)
             bufs = [scratch[i * codec.nbytes:(i + 1) * codec.nbytes] for i in range(len(starts))]
-            ok = list(self._batch.get_into([ks[0] for ks in page_keys], bufs, self._scratch_region()))
+            ok = self._batch.wait(self._batch.submit_batch_get([ks[0] for ks in page_keys], bufs, self._scratch_region()))
             codec.copy_in(pool, starts, scratch, ok)
             return ok
         keys, bufs, owner = [], [], []
@@ -588,7 +580,7 @@ class AutumnKVCacheStorage(HiCacheStorage):  # type: ignore[misc]
             bufs += segs
             owner += [i] * len(segs)
         got = [True] * len(starts)
-        for i, good in zip(owner, self._batch.get_into(keys, bufs, codec.region)):
+        for i, good in zip(owner, self._batch.wait(self._batch.submit_batch_get(keys, bufs, codec.region))):
             got[i] = got[i] and good
         return got
 

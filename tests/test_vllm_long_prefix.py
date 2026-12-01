@@ -323,6 +323,20 @@ class _Batch:
 
     def __init__(self):
         self.kv = {}
+        self.done = {}
+
+    def _submit(self, result):
+        self.done[len(self.done) + 1] = result
+        return len(self.done)
+
+    def wait(self, batch_id):
+        return self.done[batch_id]
+
+    def submit_batch_set(self, keys, views, ttl, region, ranks=None):
+        return self._submit(self.put_from(keys, views, ttl, region, ranks))
+
+    def submit_batch_get(self, keys, dests, region):
+        return self._submit(self.get_into(keys, dests, region))
 
     def put_from(self, keys, views, ttl, region, ranks=None):
         oks = []

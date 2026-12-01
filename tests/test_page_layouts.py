@@ -123,12 +123,29 @@ def fill(pool, seed):
 
 
 class FakeStore:
-    """put_from / get_into on bytes, batch_head on presence; records every buffer."""
+    """EventBatchClient on bytes, batch_head on presence; records every buffer."""
 
     def __init__(self):
         self.data, self.put_bufs, self.get_bufs, self.regions = {}, [], [], []
         self.ranks = {}  # key -> eviction rank of its last put
         self.exists_calls = self.head_calls = 0
+        self.done = {}
+
+    def _submit(self, result):
+        self.done[len(self.done) + 1] = result
+        return len(self.done)
+
+    def wait(self, batch_id):
+        return self.done[batch_id]
+
+    def submit_batch_set(self, keys, bufs, ttl_secs=0, region=None, ranks=None):
+        return self._submit(self.put_from(keys, bufs, ttl_secs, region, ranks))
+
+    def submit_batch_get(self, keys, bufs, region=None):
+        return self._submit(self.get_into(keys, bufs, region))
+
+    def submit_batch_exists(self, keys):
+        return self._submit(self.exists(keys))
 
     def put_from(self, keys, bufs, ttl_secs=0, region=None, ranks=None):
         self.put_bufs += bufs
@@ -351,7 +368,7 @@ def test_a_host_index_off_the_pool_fails_the_batch(start):
 
 
 def test_presence_is_probed_with_the_blocking_call():
-    """BatchClient.exists, not the awaitable batch_head."""
+    """EventBatchClient's exists, not the awaitable batch_head."""
     store, pool = FakeStore(), MHAPool("page_first")
     fill(pool, 8)
     b = backend(store, pool)
@@ -359,18 +376,6 @@ def test_presence_is_probed_with_the_blocking_call():
     store.exists_calls = 0
     assert b.batch_exists(HASHES) == len(HASHES)
     assert (store.exists_calls, store.head_calls) == (2, 0)  # first page, then all
-
-
-def test_presence_falls_back_to_batch_head_without_exists():
-    class OldStore(FakeStore):
-        exists = None  # a native module from before BatchClient.exists
-
-    store, pool = OldStore(), MHAPool("page_first")
-    fill(pool, 9)
-    b = backend(store, pool)
-    assert all(b.batch_set_v1(HASHES, indices(STARTS)))
-    assert b.batch_exists(HASHES) == len(HASHES)
-    assert store.head_calls >= 2
 
 
 class Registered:

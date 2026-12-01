@@ -125,7 +125,7 @@ def main() -> int:
 
     # ── 6. TTL: marker expires before its layers; lazy expiry on read ────────
     # Exercises the new `ttl_secs` plumbing all the way through the native
-    # binding (Client.put / BatchClient.put_from) into the partition layer's
+    # binding (Client.put / EventBatchClient.submit_batch_set) into the partition layer's
     # expires_at + read-path lazy expiry. A ttl_secs=1 store writes the marker
     # with ttl=1 and the layers with ttl=1+grace, so after the marker expires
     # the layers must STILL be present (the "marker present ⇒ layers present"
@@ -148,22 +148,23 @@ def main() -> int:
     )
     log.info("TTL lazy-expiry + marker-before-layer ordering OK")
 
-    # ── 6b. batch path (BatchClient.put_from) TTL, no grace ──────────────────
+    # ── 6b. batch path (submit_batch_set) TTL, no grace ──────────────────
     # §6 proves the marker (single Client.put) TTL, but the layer write goes via
     # the batched bulk path at ttl+grace (301s), so a regressed batch TTL would
-    # still look alive at +3s. Drive BatchClient.put_from with a bare 1s TTL to
+    # still look alive at +3s. Drive submit_batch_set with a bare 1s TTL to
     # prove it actually threads expires_at (the path the connector uses most).
     bch = prefix_hash([1, 1, 1, 1], 4)
     bkey = store._key(bch, "batch.layer")
-    assert ttl_store._batch.put_from([bkey], [_page(0xAB, page_bytes)], 1) == [True], (
+    b = ttl_store._batch
+    assert b.wait(b.submit_batch_set([bkey], [_page(0xAB, page_bytes)], 1)) == [True], (
         "batch TTL put failed"
     )
     assert ttl_store.exists(bch, "batch.layer") is True, "batch key must exist before its TTL"
     time.sleep(3)
     assert ttl_store.exists(bch, "batch.layer") is False, (
-        "BatchClient.put_from must thread ttl_secs → expires_at (key must lazily expire)"
+        "submit_batch_set must thread ttl_secs → expires_at (key must lazily expire)"
     )
-    log.info("batch-path (BatchClient.put_from) TTL plumbing OK")
+    log.info("batch-path (submit_batch_set) TTL plumbing OK")
 
     log.info("ALL vLLM DATA-PLANE TESTS PASSED")
     return 0
