@@ -92,6 +92,7 @@ memory; set `transport` to `"ucx"` for RDMA.
 
 ```bash
 python -m sglang.launch_server --model-path <model> \
+  --page-size 64 \
   --enable-hierarchical-cache \
   --hicache-mem-layout page_first_direct \
   --hicache-write-policy write_through \
@@ -107,6 +108,12 @@ python -m sglang.launch_server --model-path <model> \
     "hicache_storage_pass_prefix_keys": true
   }'
 ```
+
+Set `--page-size` (64 above): SGLang's default of 1 makes every token its own
+page, so a 13K-token prefix is about 13K existence probes and reads. Measured
+with Qwen3-VL-4B on one H200 and the memory tier on: reading that prefix back
+took 15–25 s at page size 1 against about 1 s to recompute it, and 0.7–1.9 s at
+page size 64.
 
 The other keys are under "Architecture notes" below.
 
